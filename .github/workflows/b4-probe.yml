@@ -28,4 +28,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Probe
         shell: bash
-        run: cargo test -p atlas-etw --test restart_probe --release -- --ignored --test-threads=1 --nocapture
+        run: cargo test -p atlas-etw --test identity_probe --release -- --ignored --test-threads=1 --nocapture
