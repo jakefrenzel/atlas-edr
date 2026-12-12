@@ -1,6 +1,6 @@
 # Plan 1b-4b — Blinding Detection: Brainstorm Notes (handoff)
 
-**Status:** in brainstorm (started 2026-11-04). Sub-project 1, spec `2026-10-01-etw-sensor-design.md` §9. The contract from earlier plans: the "Interfaces for later plans" sections of plans 1b-3c, 1b-4a, 1b-4a-p2 and 1b-4a-p3. Earlier scope: [1b-4 notes](2026-10-12-etw-sensor-1b-4-brainstorm-notes.md), S1.
+**Status:** in brainstorm (started 2026-11-04); 1b-4b-1's brainstorm done and its spec approved (2026-12-12), in planning. Sub-project 1, spec `2026-10-01-etw-sensor-design.md` §9. The contract from earlier plans: the "Interfaces for later plans" sections of plans 1b-3c, 1b-4a, 1b-4a-p2 and 1b-4a-p3. Earlier scope: [1b-4 notes](2026-10-12-etw-sensor-1b-4-brainstorm-notes.md), S1.
 
 ## Decisions
 
@@ -66,4 +66,4 @@
 ## Next steps
 
 1. Plan 1b-4a-p4: brainstorm and host run done ([p4 notes](2026-11-04-etw-sensor-1b-4a-p4-brainstorm-notes.md): C1, C2, C3); [plan](../plans/2026-11-05-etw-sensor-1b-4a-p4-plan.md) built (2026-11-05).
-2. Brainstorm 1b-4b-1: B1–B10 decided (2026-12-10); the spec draft's review (6a25628) brought R1–R4; revision 2 (5a535aa) re-reviewed with nothing major, its minor points folded in. R5 decided C (2026-12-12). Next: the user's approval of the spec, verify-first (B4/R1's wait behind a pass; B8's `DCEnd` timing, a normal run, an external stop; M6's first-query values), the plan, its review, approval.
+2. Brainstorm 1b-4b-1: B1–B10 decided (2026-12-10); the spec draft's review (6a25628) brought R1–R4; revision 2 (5a535aa) re-reviewed with nothing major, its minor points folded in. R5 decided C (2026-12-12); the spec approved by the user (2026-12-12). Next: verify-first (B4/R1's wait behind a pass; B8's `DCEnd` timing, a normal run, an external stop; M6's first-query values), the plan, its review, approval.
