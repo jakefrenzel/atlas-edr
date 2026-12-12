@@ -1,0 +1,44 @@
+name: verify-probe
+
+on:
+  push:
+    branches: [scratch/1b4b1-verify]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.97"
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2
+      - name: First query (M6)
+        shell: bash
+        run: cargo test -p atlas-etw --test verify_probe --release -- --ignored --test-threads=1 --nocapture first_query
+      - name: DCEnd timing (B8, M7)
+        shell: bash
+        run: cargo test -p atlas-etw --test verify_probe --release -- --ignored --test-threads=1 --nocapture dcend
+      - name: Pass time, idle (B4, R1)
+        shell: bash
+        env:
+          PASS_PROBE_LABEL: idle
+        run: cargo test -p atlas-agent --test pass_probe --release -- --ignored --nocapture
+      - name: Pass time, every CPU busy (B4, R1)
+        shell: bash
+        run: |
+          export PASS_PROBE_LABEL=spin PASS_PROBE_SPIN="$NUMBER_OF_PROCESSORS"
+          cargo test -p atlas-agent --test pass_probe --release -- --ignored --nocapture

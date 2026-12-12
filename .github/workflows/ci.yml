@@ -3,6 +3,7 @@ name: ci
 
 on:
   push:
+    branches-ignore: [scratch/1b4b1-verify]
   pull_request:
 
 permissions:
