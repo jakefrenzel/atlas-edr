@@ -682,6 +682,7 @@ fn a_set_attributes_the_seeder_answers_leaves_the_caches_alone() {
         kind: HandleKind::File,
         taken: ms(1_000),
         asked: vec![0xB],
+        pass: 0,
         named: vec![Named { address: 0xB, owner_pid: 100, name: f.into() }],
         unnamable: vec![],
     }));
@@ -1062,7 +1063,7 @@ fn an_unknown_handle_is_named_by_the_seeder_or_dropped() {
         .requests()
         .into_iter()
         .filter_map(|r| match r {
-            Request::Seed { kind: HandleKind::File, addresses } if !addresses.is_empty() => Some(addresses),
+            Request::Seed { kind: HandleKind::File, addresses, .. } if !addresses.is_empty() => Some(addresses),
             _ => None,
         })
         .collect();
@@ -1071,6 +1072,7 @@ fn an_unknown_handle_is_named_by_the_seeder_or_dropped() {
         kind: HandleKind::File,
         taken: ms(1_000),
         asked: vec![0xA, 0xB],
+        pass: 0,
         named: vec![Named { address: 0xA, owner_pid: 100, name: r"\Device\HarddiskVolume3\held.txt".into() }],
         unnamable: vec![],
     }));
@@ -1205,6 +1207,7 @@ fn an_unknown_base_is_named_by_the_seeder_unless_it_was_reused() {
         kind: HandleKind::Key,
         taken: ms(900),
         asked: vec![0x50, 0x60, 0x70],
+        pass: 0,
         named: vec![
             Named { address: 0x50, owner_pid: 100, name: format!(r"\REGISTRY\USER\{SID}\Software") },
             Named { address: 0x60, owner_pid: 100, name: r"\REGISTRY\MACHINE\Elsewhere".into() },
@@ -1447,7 +1450,7 @@ fn seed_asks(t: &mut T, kind: HandleKind) -> Vec<Vec<u64>> {
     t.requests()
         .into_iter()
         .filter_map(|r| match r {
-            Request::Seed { kind: k, addresses } if k == kind && !addresses.is_empty() => Some(addresses),
+            Request::Seed { kind: k, addresses, .. } if k == kind && !addresses.is_empty() => Some(addresses),
             _ => None,
         })
         .collect()
@@ -1493,6 +1496,7 @@ fn a_reused_base_never_names_old_children() {
         kind: HandleKind::Key,
         taken: ms(1_000),
         asked: vec![0x60],
+        pass: 0,
         named: vec![Named { address: 0x60, owner_pid: 100, name: RUN.into() }],
         unnamable: vec![],
     }));
@@ -1521,7 +1525,7 @@ fn an_address_absent_from_the_table_is_answered_at_once() {
     t.at(1_000);
     assert_eq!(seed_asks(&mut t, HandleKind::Key), [vec![0x70]]);
     for (kind, asked) in [(HandleKind::Key, 0x70), (HandleKind::File, 0x80)] {
-        let s = Snapshot { kind, taken: ms(1_000), asked: vec![asked], named: vec![], unnamable: vec![] };
+        let s = Snapshot { kind, taken: ms(1_000), asked: vec![asked], pass: 0, named: vec![], unnamable: vec![] };
         t.reply(Reply::Snapshot(s));
     }
     t.at(1_800); // stream passes 1 000 ms: answered, not held to the 5 s deadline
@@ -1602,6 +1606,7 @@ fn without_on_miss_seeding_only_the_start_up_pass_is_waited_for() {
         kind: HandleKind::File,
         taken: ms(1_000),
         asked: vec![],
+        pass: 1,
         named: vec![Named { address: 0xA, owner_pid: 100, name: r"\Device\HarddiskVolume3\held.txt".into() }],
         unnamable: vec![],
     }));
@@ -1633,6 +1638,7 @@ fn without_on_miss_seeding_the_address_history_ends_with_the_start_up_passes() {
                 kind,
                 taken: ms(1_000),
                 asked: vec![],
+                pass: 1,
                 named: vec![],
                 unnamable: vec![],
             }));
@@ -1820,6 +1826,222 @@ fn a_posix_double_report_through_a_short_name_is_one_delete() {
 
 /// Without seeding (no SeDebugPrivilege), a delete through a handle the agent
 /// never saw opened. The DeletePath carries the path; 1b-3a reported it.
+/// The full passes asked since the last look: (kind, generation).
+fn passes(t: &mut T) -> Vec<(HandleKind, u64)> {
+    t.requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::Seed { kind, addresses, pass } if addresses.is_empty() => Some((kind, pass)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A full pass's snapshot, taken at `taken` ms.
+fn full(kind: HandleKind, taken: i64, pass: u64, named: Vec<Named>) -> Reply {
+    Reply::Snapshot(Snapshot { kind, taken: ms(taken), asked: vec![], pass, named, unnamable: vec![] })
+}
+
+fn held(address: u64) -> Vec<Named> {
+    vec![Named { address, owner_pid: 100, name: r"\Device\HarddiskVolume3\held.txt".into() }]
+}
+
+/// Plan 1b-4b-1a (review M1, B7): a pass's snapshot is known by its
+/// generation, one pass of a kind runs at a time, and asks while one runs
+/// make at most one more.
+#[test]
+fn passes_run_one_at_a_time_and_are_known_by_their_generation() {
+    let mut t = T::new();
+    assert_eq!(passes(&mut t), [(HandleKind::Key, 1), (HandleKind::File, 1)], "the start-up passes, keys first");
+    running(&mut t, 100, 10, EXPLORER);
+    t.reply(full(HandleKind::Key, 1, 1, vec![]));
+    t.ev(5, 100, Some(key(10)), write(0xA)); // waits for the start-up pass
+    t.ev(6, 4, None, RawEvent::FileCleanup(handle(0xA)));
+    t.at(1_000);
+    t.p.rerun_passes(&[HandleKind::File]);
+    t.p.rerun_passes(&[HandleKind::File]);
+    t.p.rerun_passes(&[HandleKind::Key]);
+    t.at(1_100);
+    assert_eq!(passes(&mut t), [(HandleKind::Key, 2)], "the file kind waits for its pass; keys do not");
+    // A snapshot of a pass not sent (or one that failed) names nothing.
+    t.reply(full(HandleKind::File, 1_000, 2, held(0xA)));
+    t.at(1_900);
+    assert!(files(&t.out).is_empty(), "named by a snapshot of the wrong generation");
+    t.reply(full(HandleKind::File, 1_000, 1, held(0xA)));
+    t.at(2_000);
+    assert_eq!(files(&t.out), [("update", r"C:\held.txt".into(), 100)]);
+    assert_eq!(passes(&mut t), [(HandleKind::File, 2)], "the two asks made one more pass, sent on the reply");
+    t.reply(full(HandleKind::File, 2_000, 2, vec![]));
+    t.at(3_000);
+    assert!(passes(&mut t).is_empty(), "never more than one waiting");
+}
+
+/// Plan 1b-4b-1a (B10): a pass with no reply 30 s after it was sent has
+/// failed: counted, its kind no longer owed it (H2 applies again), the waiting
+/// one sent; its late reply is dropped.
+#[test]
+fn a_pass_with_no_reply_fails_after_30_s() {
+    let mut t = T::new();
+    passes(&mut t);
+    running(&mut t, 100, 10, EXPLORER);
+    t.reply(full(HandleKind::Key, 1, 1, vec![]));
+    t.at(10_000);
+    t.p.rerun_passes(&[HandleKind::File]); // waits behind the start-up pass
+    t.ev(29_000, 100, Some(key(10)), write(0xB));
+    t.ev(29_001, 4, None, RawEvent::FileCleanup(handle(0xB)));
+    t.at(29_900);
+    assert!(t.p.files.map.contains_key(&0xB), "a provisional entry while the start-up pass is owed");
+    assert!(passes(&mut t).is_empty());
+    t.at(30_000);
+    assert_eq!(t.p.counters().seeder_pass_failures, 1);
+    assert_eq!(passes(&mut t), [(HandleKind::File, 2)], "the waiting pass is sent once the first failed");
+    // Asked 10 s after the start-up pass: events do not wait for it (R1).
+    t.ev(30_100, 100, Some(key(10)), write(0xC));
+    t.at(31_000);
+    assert!(!t.p.files.map.contains_key(&0xC), "H2 applies again");
+    // The failed pass's late snapshot names nothing.
+    t.reply(full(HandleKind::File, 30_500, 1, held(0xB)));
+    t.at(31_100);
+    assert!(t.p.files.map.get(&0xB).is_some_and(|e| e.nt.is_none()), "named by a failed pass's late reply");
+    assert!(files(&t.out).is_empty(), "0xB's write still waits, with its 5 s deadline");
+    // The next pass names it before that deadline (§7.4, R1).
+    t.reply(full(HandleKind::File, 31_000, 2, held(0xB)));
+    t.at(32_000); // applied once stream time passes the read
+    assert_eq!(files(&t.out), [("update", r"C:\held.txt".into(), 100)]);
+    // A pass that fails is counted each time.
+    t.p.rerun_passes(&[HandleKind::File]);
+    t.at(32_100);
+    assert_eq!(passes(&mut t), [(HandleKind::File, 3)]);
+    t.at(62_100);
+    assert_eq!(t.p.counters().seeder_pass_failures, 2);
+}
+
+/// Plan 1b-4b-1a (R1): events wait for a pass only if no other pass of its
+/// kind was asked in the minute before it, the start-up pass included; the
+/// minute runs from the ask.
+#[test]
+fn events_wait_only_for_the_first_pass_in_a_minute() {
+    let mut t = T::new();
+    passes(&mut t);
+    running(&mut t, 100, 10, EXPLORER);
+    t.reply(full(HandleKind::Key, 500, 1, vec![]));
+    t.reply(full(HandleKind::File, 500, 1, vec![]));
+    t.at(10_000);
+    t.p.rerun_passes(&[HandleKind::Key, HandleKind::File]); // 10 s after the start-up passes
+    t.at(10_000);
+    assert_eq!(passes(&mut t), [(HandleKind::Key, 2), (HandleKind::File, 2)]);
+    t.ev(10_100, 100, Some(key(10)), write(0xA));
+    t.ev(10_100, 100, Some(key(10)), reg_set(0x70, "v", 4, 4));
+    t.at(11_000);
+    assert!(!t.p.files.map.contains_key(&0xA), "no provisional entry: H2 stays on");
+    let v = values(&t.out);
+    assert_eq!((v.len(), v[0].0.as_str(), v[0].2), (1, "", true), "out at once, unresolved");
+    t.reply(full(HandleKind::Key, 11_000, 2, vec![]));
+    t.reply(full(HandleKind::File, 11_000, 2, vec![]));
+    t.at(12_000);
+    // 60 s after the last ask: this one is waited for.
+    t.at(70_000);
+    t.p.rerun_passes(&[HandleKind::Key, HandleKind::File]);
+    t.at(70_000);
+    assert_eq!(passes(&mut t), [(HandleKind::Key, 3), (HandleKind::File, 3)]);
+    t.ev(70_100, 100, Some(key(10)), write(0xB));
+    t.ev(70_100, 100, Some(key(10)), reg_set(0x71, "w", 4, 4));
+    t.at(71_000);
+    assert!(t.p.files.map.contains_key(&0xB), "a provisional entry while the pass is owed");
+    assert_eq!(values(&t.out).len(), 1, "the value set waits for the pass");
+    t.reply(Reply::Snapshot(Snapshot {
+        kind: HandleKind::Key,
+        taken: ms(71_000),
+        asked: vec![],
+        pass: 3,
+        named: vec![Named { address: 0x71, owner_pid: 100, name: RUN.into() }],
+        unnamable: vec![],
+    }));
+    t.at(72_000); // applied: named, and its value read asked
+    t.at(73_100); // the read's 1 s deadline
+    let v = values(&t.out);
+    assert_eq!((v[1].0.as_str(), v[1].2), (r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", false));
+}
+
+/// Plan 1b-4b-1a (R1): the start-up deadline (5 s) holds while a pass that
+/// events may wait for is owed; after it, an on-miss wait has the 2 s one.
+#[test]
+fn the_start_up_deadline_holds_only_while_a_pass_may_be_waited_for() {
+    let mut t = T::seeding_on_miss();
+    passes(&mut t);
+    running(&mut t, 100, 10, EXPLORER);
+    t.ev(5, 100, Some(key(10)), reg_set(0x70, "v", 4, 4)); // the start-up pass is owed
+    t.at(1_000);
+    t.reply(full(HandleKind::Key, 1_000, 1, vec![]));
+    t.ev(2_000, 100, Some(key(10)), reg_set(0x71, "w", 4, 4));
+    // Stream time reaches the pass first: 0x70, absent from it, is answered;
+    // 0x71 is processed after it, so asked on a miss, waiting from now.
+    t.at(2_800);
+    assert_eq!(values(&t.out).len(), 1, "0x70 answered by the pass");
+    t.at(4_700);
+    assert_eq!(values(&t.out).len(), 1, "0x71 still waits");
+    t.at(4_900); // 2 s after its wait began, not 5 s
+    let v = values(&t.out);
+    assert_eq!((v.len(), v[1].1.as_str()), (2, "w"), "{v:?}");
+}
+
+/// Plan 1b-4b-1a (review M1): a full pass covers only what existed when it
+/// read the table. A handle first seen after that, absent from the table, is
+/// not marked unnamable: it waits for the next pass.
+#[test]
+fn a_full_pass_covers_only_what_existed_when_it_read_the_table() {
+    let mut t = T::new();
+    passes(&mut t);
+    running(&mut t, 100, 10, EXPLORER);
+    t.ev(5, 100, Some(key(10)), write(0xB)); // before the read at 1 000 ms
+    t.ev(5, 100, Some(key(10)), reg_set(0x71, "v", 4, 4));
+    t.ev(1_200, 100, Some(key(10)), write(0xA)); // after it
+    t.ev(1_200, 100, Some(key(10)), reg_set(0x70, "w", 4, 4));
+    t.at(2_000); // processed while the passes are owed
+    assert!(t.p.files.map.contains_key(&0xA) && t.p.files.map.contains_key(&0xB));
+    t.reply(full(HandleKind::File, 1_000, 1, vec![]));
+    t.reply(full(HandleKind::Key, 1_000, 1, vec![]));
+    t.at(2_100);
+    assert!(t.p.seeding.is_unnamable(HandleKind::File, 0xB) && t.p.seeding.is_unnamable(HandleKind::Key, 0x71));
+    assert!(!t.p.seeding.is_unnamable(HandleKind::File, 0xA), "a handle newer than the read");
+    assert!(!t.p.seeding.is_unnamable(HandleKind::Key, 0x70), "a key waiter newer than the read");
+    assert_eq!(values(&t.out).len(), 1, "0x71 answered; 0x70 still waits for its deadline");
+}
+
+/// Plan 1b-4b-1a: the reuse rule's address history is kept while any pass is
+/// owed or queued, a re-run one too, and goes once none is.
+#[test]
+fn the_address_history_is_kept_while_a_rerun_pass_is_owed() {
+    let history = |t: &T| t.p.bookkeeping().into_iter().find(|(n, _)| *n == "address history").unwrap().1;
+    let mut t = T::new();
+    passes(&mut t);
+    running(&mut t, 100, 10, EXPLORER);
+    t.reply(full(HandleKind::Key, 500, 1, vec![]));
+    t.reply(full(HandleKind::File, 500, 1, vec![]));
+    t.at(1_000);
+    t.ev(1_100, 100, Some(key(10)), create(0x1, 0xA, r"\Device\HarddiskVolume3\a.txt", 0));
+    t.at(2_000);
+    assert_eq!(history(&t), 0, "no pass owed: no history");
+    t.p.rerun_passes(&[HandleKind::File]);
+    t.ev(2_100, 100, Some(key(10)), create(0x2, 0xB, r"\Device\HarddiskVolume3\b.txt", 0));
+    t.at(3_000);
+    assert_eq!(history(&t), 1, "kept while the re-run pass is owed");
+    t.reply(full(HandleKind::File, 3_000, 2, vec![]));
+    t.at(4_000);
+    assert_eq!(history(&t), 0, "gone with it");
+}
+
+/// Plan 1b-4b-1a: with seeding off, nothing is asked again.
+#[test]
+fn no_pass_is_asked_with_seeding_off() {
+    let mut t = T::with(Config { seed_on_start: false, ..Config::default() }, FakeLookups::default());
+    assert!(passes(&mut t).is_empty());
+    t.at(1_000);
+    t.p.rerun_passes(&[HandleKind::Key, HandleKind::File]);
+    t.at(1_100);
+    assert!(passes(&mut t).is_empty());
+}
+
 #[test]
 fn a_delete_through_an_unknown_handle_without_seeding() {
     let cfg = Config { seed_on_miss: false, seed_on_start: false, ..Config::default() };
@@ -2045,6 +2267,7 @@ fn an_entry_waited_on_stays_until_answered() {
         kind: HandleKind::File,
         taken: ms(1_500),
         asked: vec![],
+        pass: 1,
         named: vec![Named { address: 0xA, owner_pid: 100, name: r"\Device\HarddiskVolume3\held.txt".into() }],
         unnamable: vec![],
     }));
@@ -2106,6 +2329,7 @@ fn with_on_miss_seeding_an_unknown_write_still_asks() {
         kind: HandleKind::File,
         taken: ms(1_000),
         asked: vec![],
+        pass: 1,
         named: vec![],
         unnamable: vec![],
     }));
@@ -2127,6 +2351,7 @@ fn after_the_start_up_pass_a_late_write_is_still_absorbed() {
         kind: HandleKind::File,
         taken: ms(1_000),
         asked: vec![],
+        pass: 1,
         named: vec![],
         unnamable: vec![],
     }));

@@ -221,6 +221,7 @@ pub fn report(prev: &Snapshot, now: &Snapshot) -> (HealthReport, Diagnostics) {
         retention_evictions: None,
         file_op_failed: p(|c| c.file_op_failed),
         pending_overflow: p(|c| c.pending_overflow),
+        seeder_pass_failures: p(|c| c.seeder_pass_failures),
         seeding_enabled: Some(now.seeding),
         seeder_handles_named: Some(d(s0.seeder_handles_named, s1.seeder_handles_named)),
         seeder_handles_failed: Some(d(s0.seeder_handles_failed, s1.seeder_handles_failed)),

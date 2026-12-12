@@ -113,7 +113,7 @@ impl<L: Lookups> Pipeline<L> {
     }
 
     fn key_wait(&mut self, partial: String, root: u64) -> KeyPath {
-        let can_wait = self.cfg.seed_on_miss || self.seeding.startup_pending(HandleKind::Key);
+        let can_wait = self.cfg.seed_on_miss || self.seeding.pass_may_wait(HandleKind::Key);
         if !can_wait || self.seeding.is_unnamable(HandleKind::Key, root) {
             return KeyPath::Unresolved(partial);
         }
@@ -145,7 +145,7 @@ impl<L: Lookups> Pipeline<L> {
             }
             KeyPath::Wait { partial, root } => {
                 set_path(&mut ev, &partial, true);
-                let w = self.seeder_wait(false);
+                let w = self.seeder_wait(HandleKind::Key, false);
                 let id = self.completion.push_pending(ev, vec![w]);
                 self.reg.waiting.entry(root).or_default().push(KeyWaiter { id, ts, key, read });
                 self.reg.waiter_root.insert(id, root);

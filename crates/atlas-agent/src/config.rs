@@ -17,8 +17,11 @@ pub struct Config {
     pub value_read_deadline: Duration,
     pub expand_deadline: Duration,
     pub seeder_deadline: Duration,
-    /// The seeder deadline during the first `startup_period` after start (§3.2).
+    /// The seeder deadline while a start-up pass that events may wait for is
+    /// owed (§3.2; plan 1b-4b-1a, R1).
     pub seeder_startup_deadline: Duration,
+    /// A start-up pass with no reply this long after it was sent has failed
+    /// (§7.4; plan 1b-4b-1a, B10).
     pub startup_period: Duration,
     /// Launch join: the two halves match within this window (§5.2).
     pub join_window: Duration,

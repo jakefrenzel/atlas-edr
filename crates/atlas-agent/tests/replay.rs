@@ -448,10 +448,11 @@ fn bench_pipeline_per_event() {
                 // The seeder answers the start-up passes with an empty table, as
                 // on a host whose earlier handles all closed.
                 let reply = match r {
-                    Request::Seed { kind, addresses } => Some(Reply::Snapshot(Snapshot {
+                    Request::Seed { kind, addresses, pass } => Some(Reply::Snapshot(Snapshot {
                         kind,
                         taken: now,
                         asked: addresses,
+                        pass,
                         named: vec![],
                         unnamable: vec![],
                     })),

@@ -63,6 +63,8 @@ pub struct Counters {
     pub flow_table_evictions: u64,
     pub file_op_failed: u64,
     pub pending_overflow: u64,
+    /// Start-up passes with no reply 30 s after they were sent (plan 1b-4b-1a, B10).
+    pub seeder_pass_failures: u64,
     /// Events dropped at emission because their actor is the agent (§5.5).
     pub self_filtered: u64,
 }

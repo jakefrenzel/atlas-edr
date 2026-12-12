@@ -153,7 +153,7 @@ pub struct Services {
     invalidations: Arc<Mutex<Invalidations>>,
     /// The most invalidations that wait for either cache (the lane's capacity).
     invalidations_cap: usize,
-    seeder: Option<SyncSender<(HandleKind, Vec<u64>)>>,
+    seeder: Option<SyncSender<(HandleKind, Vec<u64>, u64)>>,
     replies: Receiver<Reply>,
     counters: Arc<ServiceCounters>,
 }
@@ -285,9 +285,9 @@ impl Services {
             }
             Request::ReadValue { id, read } => self.count(self.reader.try_send(ReaderJob::Read(id, read))),
             Request::Expand { id, slot, nt_path } => self.count(self.expander.try_send((id, slot, nt_path))),
-            Request::Seed { kind, addresses } => {
+            Request::Seed { kind, addresses, pass } => {
                 if let Some(s) = &self.seeder {
-                    self.count(s.try_send((kind, addresses)));
+                    self.count(s.try_send((kind, addresses, pass)));
                 }
             }
         }
@@ -514,7 +514,7 @@ mod tests {
         let s = Services::start(&ServiceConfig::default());
         assert_eq!(s.seeding(), privilege::enable(privilege::DEBUG));
         if !s.seeding() {
-            s.submit(Request::Seed { kind: HandleKind::Key, addresses: vec![] });
+            s.submit(Request::Seed { kind: HandleKind::Key, addresses: vec![], pass: 1 });
             std::thread::sleep(Duration::from_millis(200));
             assert_eq!(s.replies().count(), 0);
             assert_eq!(s.counters().service_queue_drops.load(Ordering::Relaxed), 0);

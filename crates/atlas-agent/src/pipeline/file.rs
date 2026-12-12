@@ -414,7 +414,7 @@ impl<L: Lookups> Pipeline<L> {
         // nothing can name a handle the agent never saw opened: its Update
         // would be dropped, and an entry would hold memory until a Close
         // that may never come (H2).
-        if !self.cfg.seed_on_miss && !self.seeding.startup_pending(HandleKind::File) {
+        if !self.cfg.seed_on_miss && !self.seeding.pass_may_wait(HandleKind::File) {
             return;
         }
         let mut e = entry(None, None, h.ts);
@@ -456,7 +456,7 @@ impl<L: Lookups> Pipeline<L> {
                 self.push_with(ev, vec![], expansion(expand, Expansion::file(Some(fo))));
             }
             None => {
-                let can_wait = self.cfg.seed_on_miss || self.seeding.startup_pending(HandleKind::File);
+                let can_wait = self.cfg.seed_on_miss || self.seeding.pass_may_wait(HandleKind::File);
                 if !can_wait || self.seeding.is_unnamable(HandleKind::File, fo) {
                     if drop_unresolved {
                         self.counters.unknown_file_object += 1;
@@ -469,7 +469,7 @@ impl<L: Lookups> Pipeline<L> {
                 }
                 // A seeded name is the handle's final (long) path: no expansion needed.
                 let ev = self.file_event(ts, actor, empty_file(), action);
-                let w = self.seeder_wait(drop_unresolved);
+                let w = self.seeder_wait(HandleKind::File, drop_unresolved);
                 let id = self.completion.push_pending(ev, vec![w]);
                 if let Some(e) = self.files.map.get_mut(&fo) {
                     e.waiting.push((id, ts, fill));

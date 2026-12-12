@@ -282,7 +282,7 @@ impl Seeder {
         }
         c.seeder_handles_named.fetch_add(named.len() as u64, Ordering::Relaxed);
         c.seeder_handles_failed.fetch_add(unnamable.len() as u64, Ordering::Relaxed);
-        Some(Snapshot { kind, taken, asked, named, unnamable })
+        Some(Snapshot { kind, taken, asked, pass: 0, named, unnamable })
     }
 }
 
@@ -290,7 +290,7 @@ impl Seeder {
 /// 1b-4a-p4, C2): below normal, a busy machine held the start-up pass for 12 s or more.
 pub(crate) fn run(
     mut seeder: Seeder,
-    jobs: Receiver<(HandleKind, Vec<u64>)>,
+    jobs: Receiver<(HandleKind, Vec<u64>, u64)>,
     replies: Sender<Reply>,
     cfg: &ServiceConfig,
 ) {
@@ -304,15 +304,15 @@ pub(crate) fn run(
             jobs.recv_timeout(budget.retry_in(Instant::now()))
         };
         match job {
-            Ok((kind, addresses)) if addresses.is_empty() => {
+            Ok((kind, addresses, pass)) if addresses.is_empty() => {
                 // The start-up pass: at once, and not charged.
                 if let Some(s) = seeder.snapshot(kind, Vec::new())
-                    && replies.send(Reply::Snapshot(s)).is_err()
+                    && replies.send(Reply::Snapshot(Snapshot { pass, ..s })).is_err()
                 {
                     return;
                 }
             }
-            Ok((kind, addresses)) => {
+            Ok((kind, addresses, _)) => {
                 let new = waiting.add(kind, addresses);
                 if new && !budget.allows(Instant::now()) {
                     counters.seeder_deferred_rereads.fetch_add(1, Ordering::Relaxed);

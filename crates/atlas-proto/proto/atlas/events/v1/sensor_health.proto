@@ -112,6 +112,8 @@ message SensorHousekeeping {
   // Requests to the agent's service threads dropped because their queue was full. A dropped
   // work request costs its event's deadline; a dropped invalidation clears the 8.3 name cache.
   optional uint64 service_queue_drops = 18;
+  // Start-up passes over the handle table with no reply 30 s after they were sent.
+  optional uint64 seeder_pass_failures = 19;
 }
 
 // What the agent's ETW sessions delivered to it.

@@ -27,7 +27,7 @@ use crate::input::{Header, Incoming};
 use crate::keymap::KeyMap;
 use crate::ordering::{Ordering, Pushed};
 use crate::process::{Identity, ProcInfo, ProcessCache, start_key};
-use crate::services::{Lookups, Reply, Request};
+use crate::services::{HandleKind, Lookups, Reply, Request};
 use crate::time::{Anchor, Clock};
 use crate::watchlist::{BadPattern, Watchlist};
 
@@ -123,7 +123,11 @@ impl<L: Lookups> Pipeline<L> {
         };
         p.seed_builtins();
         if p.cfg.seed_on_start {
-            p.seeding.start(&mut p.requests);
+            // The start-up passes, keys first (§7.4).
+            let minute = p.ticks.of(seed::WAIT_ONCE_PER);
+            for kind in [HandleKind::Key, HandleKind::File] {
+                p.seeding.ask_pass(kind, p.started, minute, &mut p.requests);
+            }
         }
         Ok(p)
     }
@@ -149,7 +153,7 @@ impl<L: Lookups> Pipeline<L> {
             Reply::ValueRead { id, result } => self.on_value_read(id, result),
             Reply::EarlyRead { event, read, result } => self.reg.on_early_read(event, read, result),
             Reply::Expanded { id, slot, long_path } => self.on_expanded(id, slot, long_path),
-            Reply::Snapshot(s) => self.seeding.queue(s),
+            Reply::Snapshot(s) => self.seeding.on_snapshot(s, self.now, &mut self.requests),
         }
     }
 
@@ -190,12 +194,27 @@ impl<L: Lookups> Pipeline<L> {
         c.file_map_evictions = self.files.evictions();
         c.flow_table_evictions = self.net.evictions();
         c.pending_overflow = self.completion.overflow();
+        c.seeder_pass_failures = self.seeding.pass_failures;
         c
     }
 
     /// Re-anchors `meta.time` (every 60 s, §3.3).
     pub fn set_anchor(&mut self, anchor: Anchor) {
         self.clock.set_anchor(anchor);
+    }
+
+    /// Runs the start-up pass again for `kinds`, in order (plan 1b-4b-1a; §7.4):
+    /// after a Session A restart both kinds, keys first (B4); after Kernel-File
+    /// or Kernel-Registry is re-enabled, that kind (R3). Asked at the last
+    /// tick's clock. Nothing is asked with seeding off.
+    pub fn rerun_passes(&mut self, kinds: &[HandleKind]) {
+        if !self.cfg.seed_on_start {
+            return;
+        }
+        let minute = self.ticks.of(seed::WAIT_ONCE_PER);
+        for kind in kinds {
+            self.seeding.ask_pass(*kind, self.now, minute, &mut self.requests);
+        }
     }
 
     /// Adds a start key to the self-filter (the canary child, §5.5; plan 1b-4).
@@ -222,6 +241,7 @@ impl<L: Lookups> Pipeline<L> {
     fn advance(&mut self, stream: i64) {
         self.step(stream);
         let s = self.stream;
+        self.seeding.expire_passes(self.now, self.ticks.of(self.cfg.startup_period), &mut self.requests);
         self.seeding.flush_asks(self.now, self.ticks, &mut self.requests);
         self.reg.prune_early(s.saturating_sub(self.ticks.of(self.cfg.hold)));
         // Address history is only needed while a snapshot or a waiting event can predate it.
@@ -364,9 +384,11 @@ impl<L: Lookups> Pipeline<L> {
         Wait { reason, deadline: Some(self.now.saturating_add(self.ticks.of(deadline))), drop_at_deadline: false }
     }
 
-    pub(crate) fn seeder_wait(&self, drop_at_deadline: bool) -> Wait {
-        let startup = self.now.saturating_sub(self.started) < self.ticks.of(self.cfg.startup_period);
-        let d = if startup { self.cfg.seeder_startup_deadline } else { self.cfg.seeder_deadline };
+    /// The wait for the seeder to name a `kind` handle: the start-up deadline
+    /// while a pass that events may wait for is owed (R1), else the on-miss one.
+    pub(crate) fn seeder_wait(&self, kind: HandleKind, drop_at_deadline: bool) -> Wait {
+        let d =
+            if self.seeding.pass_may_wait(kind) { self.cfg.seeder_startup_deadline } else { self.cfg.seeder_deadline };
         Wait { drop_at_deadline, ..self.wait(Reason::Seeder, d) }
     }
 

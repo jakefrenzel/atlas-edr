@@ -58,8 +58,9 @@ pub enum Request {
     /// apart the paths of one event (a Rename has two); the reply repeats it.
     Expand { id: PendingId, slot: u8, nt_path: String },
     /// Read the handle table for these object addresses (§7.4). Empty: the
-    /// start-up pass over every handle.
-    Seed { kind: HandleKind, addresses: Vec<u64> },
+    /// start-up pass over every handle. `pass` is that pass's generation, which
+    /// its snapshot carries back (plan 1b-4b-1a, review M1); 0 for a re-read.
+    Seed { kind: HandleKind, addresses: Vec<u64>, pass: u64 },
 }
 
 /// A registry value read (§7.5).
@@ -103,6 +104,8 @@ pub struct Snapshot {
     pub taken: i64,
     /// The request's addresses; empty for the start-up pass.
     pub asked: Vec<u64>,
+    /// The request's `pass`: the start-up pass's generation, 0 for a re-read.
+    pub pass: u64,
     pub named: Vec<Named>,
     /// Addresses in the table that could not be named (protected processes,
     /// failed or timed-out queries, non-disk files), with their owner's PID:
