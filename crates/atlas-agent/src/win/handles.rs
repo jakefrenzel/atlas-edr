@@ -195,8 +195,10 @@ pub(crate) enum FileName {
     /// Not a disk file, or the query failed.
     Unnamable,
     /// No answer within the timeout: the helper keeps the handle and closes it
-    /// when its query returns.
-    TimedOut,
+    /// when its query returns. `stuck` names the helper if it was set aside
+    /// as stuck, holding the handle (see [`FileNamer::stuck_ids`]); `None` if
+    /// the cancel freed it.
+    TimedOut { stuck: Option<u64> },
 }
 
 impl PartialEq for Owned {
@@ -240,22 +242,31 @@ impl Helper {
 /// helpers may be stuck: past that, [`FileNamer::paused`] is true.
 pub(crate) struct FileNamer {
     helper: Helper,
-    stuck: Vec<Helper>,
+    /// Stuck helpers, each with its number.
+    stuck: Vec<(u64, Helper)>,
+    next_id: u64,
     timeout: Duration,
     max_stuck: usize,
 }
 
 impl FileNamer {
     pub(crate) fn new(timeout: Duration, max_stuck: usize) -> Self {
-        FileNamer { helper: Helper::spawn(), stuck: Vec::new(), timeout, max_stuck }
+        FileNamer { helper: Helper::spawn(), stuck: Vec::new(), next_id: 0, timeout, max_stuck }
     }
 
     /// Helpers stuck now (a Sensor Health gauge). Recovered ones are dropped.
     pub(crate) fn stuck(&mut self) -> usize {
         // A stuck helper that answered has returned: its result is stale, the
         // handle closes with it, and the thread exits once its sender drops.
-        self.stuck.retain(|h| matches!(h.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        self.stuck.retain(|(_, h)| matches!(h.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         self.stuck.len()
+    }
+
+    /// The numbers of the helpers stuck now (V1): each still holds the handle
+    /// it was asked about, so that file object cannot be freed meanwhile.
+    pub(crate) fn stuck_ids(&mut self) -> Vec<u64> {
+        self.stuck();
+        self.stuck.iter().map(|(id, _)| *id).collect()
     }
 
     /// Too many helpers are stuck: file seeding pauses (§7.4).
@@ -283,13 +294,14 @@ impl FileNamer {
             let _ = CancelSynchronousIo(HANDLE(self.helper.thread.as_raw_handle()));
         }
         match self.helper.rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(_) => {}
+            Ok(_) => FileName::TimedOut { stuck: None },
             Err(_) => {
                 let replacement = Helper::spawn();
-                self.stuck.push(std::mem::replace(&mut self.helper, replacement));
+                self.next_id += 1;
+                self.stuck.push((self.next_id, std::mem::replace(&mut self.helper, replacement)));
+                FileName::TimedOut { stuck: Some(self.next_id) }
             }
         }
-        FileName::TimedOut
     }
 }
 
@@ -391,12 +403,14 @@ mod tests {
         let t0 = std::time::Instant::now();
         let got = loop {
             let got = namer.name(dup_own(waiter_raw));
-            if (got == FileName::TimedOut && namer.stuck() == 1) || t0.elapsed() > Duration::from_secs(10) {
+            if (matches!(got, FileName::TimedOut { .. }) && namer.stuck() == 1)
+                || t0.elapsed() > Duration::from_secs(10)
+            {
                 break got;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(got, FileName::TimedOut);
+        assert!(matches!(got, FileName::TimedOut { stuck: Some(_) }), "{got:?}");
         assert_eq!(namer.stuck(), 1);
         assert!(namer.paused());
         // SAFETY: test-only; releasing the first lock grants the second.

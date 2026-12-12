@@ -25,6 +25,13 @@
 //!   once in `seeder_deferred_rereads`.
 //! - When file seeding pauses (too many stuck name queries), it stays paused
 //!   for the rest of that snapshot: the remaining file addresses are unnamable.
+//! - **A file handle whose name query timed out is not asked again** (plan
+//!   1b-4b-1a, V1) while the holder asked still holds it at that address: the
+//!   address is unnamable at once. Otherwise every full pass wedges one more
+//!   helper on the same handle, and on the host the second pass paused file
+//!   seeding for good. The record lives while the helper that timed out is
+//!   stuck: its duplicate keeps the file object, so the address cannot be
+//!   reused meanwhile. Once the helper returns, the handle is asked again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -153,6 +160,9 @@ pub(crate) struct Seeder {
     file_type: u16,
     namer: FileNamer,
     counters: Arc<ServiceCounters>,
+    /// File addresses whose name query timed out → the holder (PID, handle)
+    /// asked and the stuck helper that still holds a duplicate (V1).
+    timed_out: HashMap<u64, (u32, u64, u64)>,
 }
 
 impl Seeder {
@@ -184,6 +194,7 @@ impl Seeder {
             file_type,
             namer: FileNamer::new(cfg.name_timeout, cfg.max_stuck_helpers),
             counters,
+            timed_out: HashMap::new(),
         })
     }
 
@@ -203,10 +214,26 @@ impl Seeder {
         let mut held: Vec<(Named, (u32, u64), Option<Owned>)> = Vec::new();
         let mut unnamable: Vec<(u64, u32)> = own_only.into_iter().map(|a| (a, self.me)).collect();
         let mut paused = false;
+        if kind == HandleKind::File && !self.timed_out.is_empty() {
+            // Forgotten once its helper returns: the blocking operation is over,
+            // the duplicate closed, and the address may be reused (V1).
+            let stuck = self.namer.stuck_ids();
+            self.timed_out.retain(|_, r| stuck.contains(&r.2));
+        }
         for (address, hs) in holders {
             let owner = hs[0].pid;
             if kind == HandleKind::File && (paused || self.namer.paused()) {
                 paused = true;
+                unnamable.push((address, owner));
+                continue;
+            }
+            // Asked before and timed out, by a holder that still holds it (V1).
+            if kind == HandleKind::File
+                && self
+                    .timed_out
+                    .get(&address)
+                    .is_some_and(|&(pid, h, _)| hs.iter().any(|e| (e.pid, e.handle) == (pid, h)))
+            {
                 unnamable.push((address, owner));
                 continue;
             }
@@ -222,8 +249,13 @@ impl Seeder {
                         // The duplicate closes here: verified by the holder's handle.
                         FileName::Named(n, _dup) => Some((n, (e.pid, e.handle), None)),
                         FileName::Unnamable => None,
-                        FileName::TimedOut => {
+                        FileName::TimedOut { stuck } => {
                             c.seeder_handles_timed_out.fetch_add(1, Ordering::Relaxed);
+                            // Only a stuck helper would wedge again; a cancelled
+                            // query left nothing open.
+                            if let Some(helper) = stuck {
+                                self.timed_out.insert(address, (e.pid, e.handle, helper));
+                            }
                             None
                         }
                     },
@@ -501,6 +533,78 @@ mod tests {
             }
             assert!(problems.is_empty(), "{problems:#?}");
             assert_eq!(s.counters.seeder_table_reads.load(Ordering::Relaxed), 4, "two reads per snapshot");
+        }
+
+        /// Plan 1b-4b-1a, V1: a file handle whose name query timed out is not
+        /// asked again while its holder still holds it there, so a second pass
+        /// wedges no second helper and a full pass still names files; once the
+        /// handle is gone it is forgotten. The query blocks as in
+        /// `blocked_queries_time_out_and_recover`: a byte-range lock waits on the
+        /// file object, held here by a child, since the agent's own handles are
+        /// never asked about.
+        #[test]
+        #[ignore = "needs SeDebugPrivilege"]
+        fn a_timed_out_handle_is_not_asked_again() {
+            use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, UnlockFile};
+            use windows::Win32::System::IO::OVERLAPPED;
+            let path = std::env::temp_dir().join(format!("atlas-timed-out-{}.bin", std::process::id()));
+            struct Remove(std::path::PathBuf);
+            impl Drop for Remove {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            std::fs::write(&path, b"0123").unwrap();
+            let _cleanup = Remove(path.clone()); // dropped last, on success or failure
+            let holder = std::fs::File::open(&path).unwrap();
+            let waiter = std::fs::File::open(&path).unwrap();
+            let lock = |f: &std::fs::File| {
+                let mut ov = OVERLAPPED::default();
+                // SAFETY: test-only; a synchronous handle, so the call waits until granted.
+                unsafe { LockFileEx(HANDLE(f.as_raw_handle()), LOCKFILE_EXCLUSIVE_LOCK, None, 1, 0, &mut ov) }.unwrap();
+            };
+            lock(&holder);
+            let waiter_raw = HANDLE(waiter.as_raw_handle());
+            let child = Holder::new(&[waiter_raw]);
+            let pid = child.0.id();
+            let fa = object_of(waiter_raw);
+            let t = std::thread::spawn(move || {
+                lock(&waiter);
+                waiter
+            });
+            let mut s = seeder();
+            let timed_out = |s: &Seeder| s.counters.seeder_handles_timed_out.load(Ordering::Relaxed);
+            // Until the lock request is pending the query is answered: ask until
+            // one times out, rather than guessing how long the thread takes.
+            let t0 = Instant::now();
+            while timed_out(&s) == 0 && t0.elapsed() < Duration::from_secs(10) {
+                s.snapshot(HandleKind::File, vec![fa]).unwrap();
+            }
+            assert_eq!(timed_out(&s), 1, "the query never blocked");
+            assert_eq!(s.namer.stuck(), 1);
+
+            let snap = s.snapshot(HandleKind::File, vec![fa]).unwrap();
+            assert_eq!(snap.unnamable, [(fa, pid)], "{snap:?}");
+            assert_eq!((timed_out(&s), s.namer.stuck()), (1, 1), "asked again: a second helper wedged");
+            let snap = s.snapshot(HandleKind::File, Vec::new()).unwrap();
+            assert!(snap.unnamable.contains(&(fa, pid)));
+            assert!(snap.named.len() > 100, "a full pass still names files: {} named", snap.named.len());
+            assert_eq!((timed_out(&s), s.namer.stuck()), (1, 1));
+
+            // SAFETY: test-only; releasing the first lock grants the second.
+            unsafe { UnlockFile(HANDLE(holder.as_raw_handle()), 0, 0, 1, 0) }.unwrap();
+            drop(t.join().unwrap());
+            let t0 = Instant::now();
+            while s.namer.stuck() != 0 && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(s.namer.stuck(), 0, "the helper returned");
+            // The child still holds the handle: asked again, and named.
+            let snap = s.snapshot(HandleKind::File, vec![fa]).unwrap();
+            assert!(s.timed_out.is_empty(), "the helper returned: forgotten");
+            assert!(snap.named.iter().any(|n| n.address == fa), "{snap:?}");
+            drop(child);
+            drop(holder);
         }
 
         /// D2: on a no-access duplicate, `ObjectNameInformation` gives the name
