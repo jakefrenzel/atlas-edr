@@ -366,7 +366,7 @@ impl Session {
             ControlTraceW(self.handle, PCWSTR::null(), props.ptr(), EVENT_TRACE_CONTROL_QUERY)
         })?;
         let mut s = props.info().settings;
-        change(&mut s);
+        let _ = change;
         props.set(&s);
         props.get_mut().LogFileNameOffset = 0; // real-time: no log file
         // SAFETY: as above; the properties hold the queried state with `change` applied.

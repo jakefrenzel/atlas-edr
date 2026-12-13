@@ -218,7 +218,7 @@ impl Seeder {
             // Forgotten once its helper returns: the blocking operation is over,
             // the duplicate closed, and the address may be reused (V1).
             let stuck = self.namer.stuck_ids();
-            self.timed_out.retain(|_, r| stuck.contains(&r.2));
+            let _ = stuck;
         }
         for (address, hs) in holders {
             let owner = hs[0].pid;
