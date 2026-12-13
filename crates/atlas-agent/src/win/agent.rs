@@ -173,10 +173,20 @@ pub fn start(opts: AgentOptions, sink: impl FnMut(Event) + Send + 'static) -> Re
     let process = Session::start(&session::Config::session_b(&opts.process_session)).map_err(AgentError::Etw)?;
     let counters = [ConsumerCounters::default(), ConsumerCounters::default()];
     let consumers = vec![
-        session::consume_with(&opts.sensor_session, callback(Which::Sensor, sensor_intake), counters[0].clone())
-            .map_err(AgentError::Etw)?,
-        session::consume_with(&opts.process_session, callback(Which::Process, process_intake), counters[1].clone())
-            .map_err(AgentError::Etw)?,
+        session::consume_with(
+            &opts.sensor_session,
+            callback(Which::Sensor, sensor_intake),
+            counters[0].clone(),
+            |_| {},
+        )
+        .map_err(AgentError::Etw)?,
+        session::consume_with(
+            &opts.process_session,
+            callback(Which::Process, process_intake),
+            counters[1].clone(),
+            |_| {},
+        )
+        .map_err(AgentError::Etw)?,
     ];
 
     let service_counters = services.counters();

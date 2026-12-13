@@ -79,6 +79,19 @@ impl Config {
         }
     }
 
+    /// The mode we start the session with: real-time, the flush timer in ms,
+    /// and for Session B the system logger. ETW may add bits of its own.
+    pub fn log_file_mode(&self) -> u32 {
+        let mode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
+        if self.kind == Kind::ProcessLogger { mode | EVENT_TRACE_SYSTEM_LOGGER_MODE } else { mode }
+    }
+
+    /// The kernel flags we start the session with: `EVENT_TRACE_FLAG_PROCESS`
+    /// for Session B, none for Session A.
+    pub fn enable_flags(&self) -> u32 {
+        if self.kind == Kind::ProcessLogger { EVENT_TRACE_FLAG_PROCESS.0 } else { 0 }
+    }
+
     /// Session B's settings: 64 KB buffers, min 4, max 16, 250 ms flush.
     pub fn session_b(name: &str) -> Config {
         Config {
@@ -95,15 +108,29 @@ impl Config {
 /// A session's state, from `ControlTraceW` (query or stop).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionInfo {
-    /// Identifies this instance of the session; a session recreated under the
-    /// same name gets a new one (§9.1).
+    /// The session's LoggerId: a small number Windows reuses, so a session
+    /// recreated under the same name may get the same one. It does not identify
+    /// an instance and cannot tell an impostor (§4.1, §9.1).
     pub logger_id: u16,
     pub events_lost: u32,
     pub realtime_buffers_lost: u32,
     pub buffers_written: u32,
     pub buffers: u32,
     pub free_buffers: u32,
+    pub settings: Settings,
+}
+
+/// A session's settings as a query reads them back (§9.1, B5). Windows may
+/// adjust the numbers we ask for (Session B's buffer counts, review M6) and
+/// adds bits of its own to the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Settings {
+    pub buffer_kb: u32,
+    pub min_buffers: u32,
+    pub max_buffers: u32,
+    pub flush_timer_ms: u32,
     pub log_file_mode: u32,
+    pub enable_flags: u32,
 }
 
 /// `EVENT_TRACE_PROPERTIES` followed by room for the logger name, 8-byte aligned.
@@ -140,8 +167,26 @@ impl Props {
             buffers_written: p.BuffersWritten,
             buffers: p.NumberOfBuffers,
             free_buffers: p.FreeBuffers,
-            log_file_mode: p.LogFileMode,
+            settings: Settings {
+                buffer_kb: p.BufferSize,
+                min_buffers: p.MinimumBuffers,
+                max_buffers: p.MaximumBuffers,
+                flush_timer_ms: p.FlushTimer,
+                log_file_mode: p.LogFileMode,
+                enable_flags: p.EnableFlags.0,
+            },
         }
+    }
+
+    /// Writes `s` into the properties, for an update.
+    fn set(&mut self, s: &Settings) {
+        let p = self.get_mut();
+        p.BufferSize = s.buffer_kb;
+        p.MinimumBuffers = s.min_buffers;
+        p.MaximumBuffers = s.max_buffers;
+        p.FlushTimer = s.flush_timer_ms;
+        p.LogFileMode = s.log_file_mode;
+        p.EnableFlags = EVENT_TRACE_FLAG(s.enable_flags);
     }
 }
 
@@ -249,11 +294,8 @@ impl Session {
         p.MinimumBuffers = cfg.min_buffers;
         p.MaximumBuffers = cfg.max_buffers;
         p.FlushTimer = cfg.flush_timer_ms;
-        p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
-        if cfg.kind == Kind::ProcessLogger {
-            p.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
-            p.EnableFlags = EVENT_TRACE_FLAG_PROCESS;
-        }
+        p.LogFileMode = cfg.log_file_mode();
+        p.EnableFlags = EVENT_TRACE_FLAG(cfg.enable_flags());
         let mut handle = CONTROLTRACE_HANDLE::default();
         // SAFETY: `props` is a properties buffer with room for the name; `name` is NUL-terminated.
         check("StartTraceW", unsafe { StartTraceW(&mut handle, PCWSTR(name.as_ptr()), props.ptr()) })?;
@@ -307,6 +349,31 @@ impl Session {
     /// The session's current state and loss counters.
     pub fn query(&self) -> Result<SessionInfo, EtwError> {
         self.control(EVENT_TRACE_CONTROL_QUERY, "ControlTraceW(query)")
+    }
+
+    /// Puts settings back in place (§9.1, B6) while the consumer keeps
+    /// running: the session is queried, `change` applied to what the query
+    /// read, and the result sent as an update. Windows applies what it can
+    /// change on a running real-time session (a system logger's flags, the
+    /// flush timer, a raised maximum buffer count) and keeps the rest; real-time
+    /// mode cannot be turned off this way. Returns the state the update reports;
+    /// query again to see what took.
+    pub fn update(&self, change: impl FnOnce(&mut Settings)) -> Result<SessionInfo, EtwError> {
+        self.check_current("ControlTraceW(update)")?;
+        let mut props = Props::new();
+        // SAFETY: `props` is a properties buffer; the handle came from StartTraceW.
+        check("ControlTraceW(query)", unsafe {
+            ControlTraceW(self.handle, PCWSTR::null(), props.ptr(), EVENT_TRACE_CONTROL_QUERY)
+        })?;
+        let mut s = props.info().settings;
+        change(&mut s);
+        props.set(&s);
+        props.get_mut().LogFileNameOffset = 0; // real-time: no log file
+        // SAFETY: as above; the properties hold the queried state with `change` applied.
+        check("ControlTraceW(update)", unsafe {
+            ControlTraceW(self.handle, PCWSTR::null(), props.ptr(), EVENT_TRACE_CONTROL_UPDATE)
+        })?;
+        Ok(props.info())
     }
 
     /// Delivers the buffers' contents now instead of at the next flush tick.

@@ -779,6 +779,88 @@ fn live_scenario() {
     finish(report, &events);
 }
 
+const SU: &str = "Atlas-Test-Update";
+
+/// Plan 1b-4b-1a (§9.1, B3, B5, B6): a query reads a session's settings back;
+/// an update changes them in place while the consumer keeps running (Session
+/// B's flag cleared brings a `DCEnd` for every running process, B8, and
+/// restored, they are as before); the consumer tells when `ProcessTrace`
+/// returns, at a stop from outside and at our own close.
+#[test]
+#[ignore = "needs administrator rights; CI runs it on its Windows runner"]
+fn settings_update_and_consumer_end() {
+    let cfg = Config::session_b(SU);
+    let consumer = |dcends: Arc<AtomicU64>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = session::consume_with(
+            SU,
+            move |rec: &EventRecord| {
+                if rec.opcode() == 4 {
+                    dcends.fetch_add(1, Ordering::Relaxed); // DCEnd
+                }
+            },
+            Default::default(),
+            move |st| {
+                let _ = tx.send(st);
+            },
+        )
+        .expect("consume");
+        (c, rx)
+    };
+    let s = Session::start(&cfg).expect("start (elevated?)");
+    let dcends = Arc::new(AtomicU64::new(0));
+    let (c, ended) = consumer(dcends.clone());
+    let first = s.query().expect("query").settings;
+    println!("first query: {first:?}");
+    assert_eq!((first.buffer_kb, first.flush_timer_ms), (cfg.buffer_kb, cfg.flush_timer_ms));
+    assert_eq!(first.log_file_mode & cfg.log_file_mode(), cfg.log_file_mode(), "our mode bits");
+    assert_eq!(first.enable_flags & cfg.enable_flags(), cfg.enable_flags(), "our flag");
+    assert!(first.min_buffers >= cfg.min_buffers && first.max_buffers >= first.min_buffers);
+    std::thread::sleep(Duration::from_millis(500)); // past the start's rundown
+
+    // The flag cleared, then restored.
+    s.update(|x| x.enable_flags = 0).expect("update: clear the flag");
+    assert_eq!(s.query().unwrap().settings.enable_flags & cfg.enable_flags(), 0, "cleared");
+    let t = Instant::now();
+    while dcends.load(Ordering::Relaxed) == 0 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let n = dcends.load(Ordering::Relaxed);
+    println!("DCEnd after the flag cleared: {n} in {:?}", t.elapsed());
+    assert!(n > 0, "a DCEnd for every running process");
+    s.update(|x| x.enable_flags = cfg.enable_flags()).expect("update: restore the flag");
+    assert_eq!(s.query().unwrap().settings, first, "restored as the first query read them");
+
+    // The flush timer raised, then put back.
+    s.update(|x| x.flush_timer_ms = 1000).expect("update: flush timer");
+    assert_eq!(s.query().unwrap().settings.flush_timer_ms, 1000);
+    s.update(|x| x.flush_timer_ms = first.flush_timer_ms).expect("update: flush timer back");
+    assert_eq!(s.query().unwrap().settings, first);
+    assert!(ended.try_recv().is_err() && !c.is_finished(), "the consumer ran through the updates");
+
+    // A stop from outside: the notice comes, with the consumer finished.
+    session::stop_by_name(SU).expect("stop from outside").expect("it existed");
+    let st = ended.recv_timeout(Duration::from_secs(5)).expect("the end notice");
+    println!("ProcessTrace returned {st} at the outside stop");
+    // The notice comes from the consumer thread just before it ends.
+    let t = Instant::now();
+    while !c.is_finished() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(c.is_finished());
+    s.abandon();
+    c.close();
+
+    // Our own close: the notice comes too.
+    let s = Session::start(&cfg).expect("start again");
+    let (c, ended) = consumer(Arc::new(AtomicU64::new(0)));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(ended.try_recv().is_err());
+    let st = c.close();
+    assert_eq!(ended.recv_timeout(Duration::from_secs(5)).ok(), Some(st), "the notice carries the status");
+    s.stop().expect("stop");
+}
+
 fn port(v: &Value, i: usize) -> u16 {
     v[i].as_u64().unwrap() as u16
 }

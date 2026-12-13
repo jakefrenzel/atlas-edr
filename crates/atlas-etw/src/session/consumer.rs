@@ -162,14 +162,18 @@ unsafe extern "system" fn trampoline(rec: *mut EVENT_RECORD) {
 /// event included (its `meta()` is `None`). The callback must stay fast (§3.2).
 /// Its counters start at 0; see [`consume_with`] for counters that outlive it.
 pub fn consume(name: &str, callback: impl FnMut(&EventRecord) + Send + 'static) -> Result<Consumer, EtwError> {
-    consume_with(name, callback, ConsumerCounters::default())
+    consume_with(name, callback, ConsumerCounters::default(), |_| {})
 }
 
-/// [`consume`], counting into the caller's `counters` (review M1).
+/// [`consume`], counting into the caller's `counters` (review M1), and calling
+/// `on_end` with `ProcessTrace`'s status on the consumer thread as soon as it
+/// returns (§9.1, B3): the session stopped, from outside or by us, or the
+/// consumer was closed. Every event has been delivered by then.
 pub fn consume_with(
     name: &str,
     callback: impl FnMut(&EventRecord) + Send + 'static,
     counters: ConsumerCounters,
+    on_end: impl FnOnce(u32) + Send + 'static,
 ) -> Result<Consumer, EtwError> {
     let ctx = Box::into_raw(Box::new(context(Box::new(callback), &counters)));
     let mut name_w: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -198,6 +202,7 @@ pub fn consume_with(
             let st = unsafe { ProcessTrace(&[handle], None, None) };
             // SAFETY: ProcessTrace has returned, so no callback can still use the context.
             drop(unsafe { Box::from_raw(ctx_addr as *mut Context) });
+            on_end(st.0);
             st.0
         })
         .map_err(|_| {
