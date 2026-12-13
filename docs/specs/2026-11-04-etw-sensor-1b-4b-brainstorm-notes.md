@@ -70,4 +70,4 @@
 ## Next steps
 
 1. Plan 1b-4a-p4: brainstorm and host run done ([p4 notes](2026-11-04-etw-sensor-1b-4a-p4-brainstorm-notes.md): C1, C2, C3); [plan](../plans/2026-11-05-etw-sensor-1b-4a-p4-plan.md) built (2026-11-05).
-2. Brainstorm 1b-4b-1: B1–B10 decided (2026-12-10); the spec draft's review (6a25628) brought R1–R4; revision 2 (5a535aa) re-reviewed with nothing major, its minor points folded in. R5 decided C (2026-12-12); the spec approved by the user (2026-12-12). Verify-first done (2026-12-12, Facts gathered); it brought V1, decided A. Split in two plans (P1): next plan 1b-4b-1a, then 1b-4b-1b; each: its review, approval.
+2. Brainstorm 1b-4b-1: B1–B10 decided (2026-12-10); the spec draft's review (6a25628) brought R1–R4; revision 2 (5a535aa) re-reviewed with nothing major, its minor points folded in. R5 decided C (2026-12-12); the spec approved by the user (2026-12-12). Verify-first done (2026-12-12, Facts gathered); it brought V1, decided A. Split in two plans (P1): plan 1b-4b-1a approved (2026-12-12, [plan](../plans/2026-12-12-etw-sensor-1b-4b-1a-plan.md)), next its build on `feat/1b-4b-1a`; then plan 1b-4b-1b: its review, approval.
