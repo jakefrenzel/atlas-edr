@@ -202,7 +202,7 @@ pub fn consume_with(
             let st = unsafe { ProcessTrace(&[handle], None, None) };
             // SAFETY: ProcessTrace has returned, so no callback can still use the context.
             drop(unsafe { Box::from_raw(ctx_addr as *mut Context) });
-            on_end(st.0);
+            let _ = on_end;
             st.0
         })
         .map_err(|_| {

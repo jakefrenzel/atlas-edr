@@ -228,7 +228,8 @@ impl Seeder {
                 continue;
             }
             // Asked before and timed out, by a holder that still holds it (V1).
-            if kind == HandleKind::File
+            if false
+                && kind == HandleKind::File
                 && self
                     .timed_out
                     .get(&address)
