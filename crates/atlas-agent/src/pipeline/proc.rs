@@ -1,12 +1,14 @@
 //! Process Launch (the join of Kernel-Process 1 and Session B's classic Start,
-//! §5.2), Terminate, Module Load, the rundown that seeds the cache (§6.2), and
-//! enrichment results (§6.3).
+//! §5.2), Terminate, Module Load, the rundown that seeds the cache (§6.2), a
+//! rundown in mid-run (§6.2, R2), and enrichment results (§6.3).
 
 use atlas_etw::parse::{ClassicKind, ClassicProcess, ImageLoad, ProcessStart, ProcessStop};
 use atlas_schema::classes::module::{ModuleAction, ModuleActivity};
 use atlas_schema::classes::process::ProcessActivity;
 use atlas_schema::limits::{CMD_LINE_MAX, USER_NAME_MAX, USER_UID_MAX, truncate_utf8};
 use atlas_schema::{Event, EventKind, File, Hashes, Process, ProcessRef, Signature, User};
+
+use std::collections::VecDeque;
 
 use super::expand::{Expansion, Slot};
 use super::{Pending, Pipeline, alive};
@@ -27,9 +29,27 @@ pub struct Launches {
     /// pid → the classic half and its header: waiting for the Kernel-Process half.
     classic: FastMap<u32, (i64, ClassicProcess, Header)>,
     enrich: Pending<EnrichTarget>,
+    /// The classic events' process key (the EPROCESS address) → start key,
+    /// for a mid-run rundown (R2). Removed at End: the addresses are reused.
+    by_object: FastMap<u64, u64>,
+    /// The starts of Session B's holes, latest last (R2): a `DCStart` after
+    /// one is from a later generation, a rundown in mid-run.
+    holes: VecDeque<i64>,
 }
 
+/// Holes remembered: a rundown comes well under a second after its restart.
+const HOLES_KEPT: usize = 8;
+
 impl Launches {
+    /// The latest hole that began before `ts`, if any.
+    fn hole_before(&self, ts: i64) -> Option<i64> {
+        self.holes.iter().rev().find(|&&start| start < ts).copied()
+    }
+
+    /// The process-key index's entries and allocated capacity.
+    pub(super) fn object_sizes(&self) -> (usize, usize) {
+        (self.by_object.len(), self.by_object.capacity())
+    }
     /// The event left the completion stage.
     pub(super) fn forget(&mut self, id: PendingId) {
         self.enrich.take(id);
@@ -46,6 +66,32 @@ impl Launches {
 }
 
 impl<L: Lookups> Pipeline<L> {
+    /// Session B was down from `start` (QPC; the last event's time before the
+    /// stop, or for a flag restore the first `DCEnd`'s) and is running again:
+    /// its rundown only fills what the process cache lacks (R2).
+    pub fn session_b_hole(&mut self, start: i64) {
+        let holes = &mut self.launches.holes;
+        if holes.len() == HOLES_KEPT {
+            holes.pop_front();
+        }
+        holes.push_back(start);
+    }
+
+    /// Indexes a classic event's process key (0: none) to its start key, once
+    /// the process is cached; within the process cache's cap (an End lost in a
+    /// hole leaves one behind).
+    fn index_object(&mut self, object: u64, key: u64) {
+        if object == 0 {
+            return;
+        }
+        let index = &mut self.launches.by_object;
+        index.insert(object, key);
+        if index.len() > self.cfg.process_cap {
+            let procs = &self.procs;
+            index.retain(|_, k| procs.get(*k).is_some());
+        }
+    }
+
     pub(super) fn on_process_start(&mut self, h: &Header, s: ProcessStart) {
         let key = start_key(self.id.kernel_boot_id, s.sequence_number);
         let nt = s.image_name.to_string_lossy();
@@ -66,18 +112,19 @@ impl<L: Lookups> Pipeline<L> {
             ..ProcInfo::new(key, s.pid)
         };
         let window = self.ticks.of(self.cfg.join_window);
-        let joined = match self.launches.classic.remove(&s.pid) {
+        let (joined, object) = match self.launches.classic.remove(&s.pid) {
             Some((ts, c, _)) if ts.abs_diff(h.ts) <= window.unsigned_abs() => {
                 self.apply_classic(&mut info, &c);
-                true
+                (true, c.unique_process_key)
             }
             Some(other) => {
                 self.launches.classic.insert(s.pid, other);
-                false
+                (false, 0)
             }
-            None => false,
+            None => (false, 0),
         };
         self.procs.insert(info.clone(), h.ts);
+        self.index_object(object, key);
         let Some(actor) = self.actor_sync(h, Class::Process) else { return };
         self.push_launch(h.ts, actor, &info, &nt, joined, Some((s.pid, key)));
     }
@@ -132,6 +179,7 @@ impl<L: Lookups> Pipeline<L> {
                         self.apply_classic(&mut info, &c);
                         let (cmd, user) = (info.cmd_line.clone(), info.user.clone());
                         self.procs.insert(info, ts);
+                        self.index_object(c.unique_process_key, key);
                         self.completion.update(id, |e| set_launch_details(e, cmd, user));
                         self.completion.resolve(id, Reason::Join);
                     }
@@ -143,8 +191,14 @@ impl<L: Lookups> Pipeline<L> {
                     }
                 }
             }
-            ClassicKind::DcStart => self.seed_rundown(&c),
-            ClassicKind::End | ClassicKind::DcEnd => {}
+            ClassicKind::DcStart => match self.launches.hole_before(h.ts) {
+                None => self.seed_rundown(&c),
+                Some(hole) => self.rundown_mid_run(&c, hole),
+            },
+            ClassicKind::End => {
+                self.launches.by_object.remove(&c.unique_process_key);
+            }
+            ClassicKind::DcEnd => {}
         }
     }
 
@@ -160,6 +214,60 @@ impl<L: Lookups> Pipeline<L> {
             info.cmd_line = live.command_line;
         }
         self.procs.insert(info, i64::MIN);
+        self.index_object(c.unique_process_key, live.start_key);
+    }
+
+    /// A `DCStart` from a later Session B generation (R2): a process the cache
+    /// knows keeps its entry, only its empty fields filled; one it does not
+    /// know (started in the hole) is looked up live and added from the hole's
+    /// start. Never emitted: a pending Launch is not completed by it.
+    fn rundown_mid_run(&mut self, c: &ClassicProcess, hole: i64) {
+        if c.pid == 0 {
+            return;
+        }
+        // Known by the process key, not the PID the hole may have reused; the
+        // entry must be that PID's and still running (the key is reused too).
+        let indexed = self
+            .launches
+            .by_object
+            .get(&c.unique_process_key)
+            .copied()
+            .filter(|&k| self.procs.get(k).is_some_and(|p| p.pid == c.pid) && !self.procs.ended(k));
+        let key = match indexed {
+            Some(k) => k,
+            None => {
+                let Some(live) = self.lookups.live_process(c.pid) else { return };
+                if self.procs.get(live.start_key).is_none() {
+                    let mut info =
+                        ProcInfo { path: self.dos(&live.image_path), ..ProcInfo::new(live.start_key, c.pid) };
+                    self.apply_classic(&mut info, c);
+                    if info.cmd_line.as_deref().is_none_or(str::is_empty) {
+                        info.cmd_line = live.command_line;
+                    }
+                    self.procs.insert(info, hole);
+                    self.index_object(c.unique_process_key, live.start_key);
+                    return;
+                }
+                live.start_key // its Launch came without the classic half
+            }
+        };
+        self.index_object(c.unique_process_key, key);
+        let cmd = c.command_line.to_string_lossy();
+        let user = match self.procs.get(key) {
+            Some(p) if p.user.is_none() => c.user_sid.as_ref().map(|sid| {
+                let uid = sid.to_string();
+                let name = self.lookups.account_name(&uid).unwrap_or_default();
+                User { uid: fit(uid, USER_UID_MAX), name: fit(name, USER_NAME_MAX) }
+            }),
+            _ => None,
+        };
+        let Some(known) = self.procs.get_mut(key) else { return };
+        if known.cmd_line.as_deref().is_none_or(str::is_empty) && !cmd.is_empty() {
+            known.cmd_line = Some(cmd);
+        }
+        if user.is_some() {
+            known.user = user;
+        }
     }
 
     /// Launch halves whose partner did not come within the join window.
@@ -183,6 +291,9 @@ impl<L: Lookups> Pipeline<L> {
                 Counters::add_class(&mut self.counters.actor_dropped, Class::Process);
                 continue;
             };
+            if self.procs.get(live.start_key).is_some() {
+                self.index_object(c.unique_process_key, live.start_key);
+            }
             if let Some(known) = self.procs.get_mut(live.start_key) {
                 // Its Kernel-Process half came, more than the join window away: that
                 // Launch stands (its own join miss is counted at its deadline). The
@@ -204,6 +315,7 @@ impl<L: Lookups> Pipeline<L> {
             self.apply_classic(&mut info, &c);
             info.parent = self.procs.lookup_at(c.parent_pid, ts).map(|p| p.to_ref(&self.id));
             self.procs.insert(info.clone(), ts);
+            self.index_object(c.unique_process_key, live.start_key);
             let Some(actor) = self.actor_sync(&h, Class::Process) else { continue };
             self.push_launch(ts, actor, &info, &live.image_path, true, None);
         }

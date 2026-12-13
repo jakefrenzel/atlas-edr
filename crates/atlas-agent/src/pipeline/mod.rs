@@ -314,12 +314,14 @@ impl<L: Lookups> Pipeline<L> {
         let (line, line_cap, pending, pending_cap) = self.completion.sizes();
         let (tcp, tcp_cap, flows, flows_cap) = self.net.sizes();
         let [confirmed, failed, opened, cleaned, retiring] = self.files.recent_sizes();
+        let (objects, objects_cap) = self.launches.object_sizes();
         let n = |len: usize, cap: usize| (len as u64, cap as u64);
         let entries = [
             ("ordering", n(self.ordering.len(), self.ordering.capacity())),
             ("completion", n(line, line_cap)),
             ("pending", n(pending, pending_cap)),
             ("processes", n(self.procs.len(), self.procs.capacity())),
+            ("process_keys", n(objects, objects_cap)),
             ("file_map", n(self.files.map.len(), self.files.map.capacity())),
             ("key_map", n(self.keys.len(), self.keys.capacity())),
             ("confirmed_irps", n(confirmed.0, confirmed.1)),

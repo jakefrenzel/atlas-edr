@@ -159,9 +159,14 @@ fn sid() -> Sid {
 }
 
 fn classic(kind: ClassicKind, pid: u32, ppid: u32, cmd: &str) -> RawEvent {
+    classic_at(kind, 0, pid, ppid, cmd)
+}
+
+/// A classic event with its process key (the EPROCESS address).
+fn classic_at(kind: ClassicKind, object: u64, pid: u32, ppid: u32, cmd: &str) -> RawEvent {
     RawEvent::ClassicProcess(ClassicProcess {
         kind,
-        unique_process_key: 0,
+        unique_process_key: object,
         pid,
         parent_pid: ppid,
         session_id: 1,
@@ -395,6 +400,131 @@ fn a_join_miss_takes_the_command_line_from_the_live_process() {
     assert_eq!((c.launch_join_miss, c.enrichment_misses), (1, 1));
 }
 
+/// A Launch of pid 200 (start key 20, process key 0x200) by explorer, both
+/// halves joined, out by 2 s.
+fn launched(t: &mut T) {
+    running(t, 100, 10, EXPLORER);
+    t.ev(5, 100, Some(key(10)), kp_start(200, 20, 100, 10, CMD));
+    t.ev(5, 100, None, classic_at(ClassicKind::Start, 0x200, 200, 100, "cmd /launched"));
+    t.at(2_000);
+}
+
+/// Plan 1b-4b-1a (R2): in a mid-run rundown a process the cache knows by its
+/// process key keeps its entry: no live lookup, its parent, image and start kept.
+#[test]
+fn a_mid_run_rundown_keeps_a_known_process() {
+    let mut t = T::new();
+    launched(&mut t);
+    // A live lookup would give another image and command line.
+    t.p.lookups.live.insert(
+        200,
+        LiveProcess { start_key: key(20), image_path: EXPLORER.into(), command_line: Some("live".into()) },
+    );
+    t.p.session_b_hole(ms(3_000));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x200, 200, 100, "cmd /rundown"));
+    t.at(5_000);
+    let p = t.p.procs.get(key(20)).unwrap();
+    assert_eq!((p.path.as_str(), p.cmd_line.as_deref()), (r"C:\Windows\System32\cmd.exe", Some("cmd /launched")));
+    assert!(p.parent.is_some() && p.integrity.is_some(), "what the Launch gave is kept");
+    assert!(t.p.procs.lookup_at(200, ms(4)).is_none(), "its start is still the Launch's");
+    assert!(launches(&t.out).len() == 1, "the rundown emits nothing");
+}
+
+/// Plan 1b-4b-1a (R2): a known process whose classic half was lost gains only
+/// what it lacked (here the user), found through the live process.
+#[test]
+fn a_mid_run_rundown_fills_only_empty_fields() {
+    let mut t = T::new();
+    running(&mut t, 100, 10, EXPLORER);
+    t.p.lookups.live.insert(200, LiveProcess { start_key: key(20), image_path: CMD.into(), command_line: None });
+    t.ev(5, 100, Some(key(10)), kp_start(200, 20, 100, 10, CMD)); // no classic half: a join miss
+    t.at(2_000);
+    let before = t.p.procs.get(key(20)).unwrap().clone();
+    assert!(before.user.is_none() && before.cmd_line.is_none());
+    t.p.session_b_hole(ms(3_000));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x200, 200, 100, "cmd /rundown"));
+    t.at(5_000);
+    let p = t.p.procs.get(key(20)).unwrap();
+    assert_eq!(p.cmd_line.as_deref(), Some("cmd /rundown"));
+    assert!(p.user.is_some(), "the user filled");
+    assert_eq!((&p.parent, &p.integrity, &p.created_time), (&before.parent, &before.integrity, &before.created_time));
+}
+
+/// Plan 1b-4b-1a (R2): a process started in the hole is added from the
+/// hole's start, not from the agent's start; a PID reused in the hole gets the
+/// new process, the old one kept.
+#[test]
+fn a_mid_run_rundown_adds_a_process_started_in_the_hole() {
+    let mut t = T::new();
+    launched(&mut t);
+    // In the hole: pid 200 exits (its End lost) and a new process takes its
+    // PID; pid 300 starts.
+    t.p.lookups.live.insert(200, LiveProcess { start_key: key(21), image_path: CMD.into(), command_line: None });
+    t.p.lookups.live.insert(300, LiveProcess { start_key: key(30), image_path: EXPLORER.into(), command_line: None });
+    t.p.session_b_hole(ms(3_000));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x210, 200, 100, "cmd /new"));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x300, 300, 100, "explorer /new"));
+    t.at(5_000);
+    let new = t.p.procs.lookup_at(300, ms(3_100)).expect("added");
+    assert_eq!((new.start_key, new.cmd_line.as_deref()), (key(30), Some("explorer /new")));
+    assert!(t.p.procs.lookup_at(300, ms(2_900)).is_none(), "from the hole's start");
+    assert_eq!(t.p.procs.lookup_at(200, ms(3_100)).unwrap().start_key, key(21), "the PID's new process");
+    assert_eq!(t.p.procs.lookup_at(200, ms(2_900)).unwrap().start_key, key(20), "the old one kept");
+    assert_eq!(launches(&t.out).len(), 1);
+}
+
+/// Plan 1b-4b-1a (R2): the index goes at End, so a reused process key is not
+/// taken for the process that had it; the first rundown is unchanged.
+#[test]
+fn the_process_key_index_goes_at_end() {
+    let sizes = |t: &T| t.p.sizes().into_iter().find(|s| s.0 == "process_keys").unwrap().1;
+    let mut t = T::new();
+    t.p.lookups.live.insert(400, LiveProcess { start_key: key(40), image_path: CMD.into(), command_line: None });
+    t.ev(0, 0, None, classic_at(ClassicKind::DcStart, 0x400, 400, 4, "first"));
+    t.at(1_000);
+    assert_eq!(sizes(&t), 1, "the first rundown fills the index");
+    assert!(t.p.procs.lookup_at(400, ms(0)).is_some(), "from the agent's start");
+    launched(&mut t);
+    assert_eq!(sizes(&t), 2);
+    t.ev(2_100, 200, None, classic_at(ClassicKind::End, 0x200, 200, 100, ""));
+    t.ev(2_100, 4, None, stop_ev(200, 20));
+    t.at(3_000);
+    assert_eq!(sizes(&t), 1);
+    // Its EPROCESS reused for another process with the same PID.
+    t.p.lookups.live.insert(200, LiveProcess { start_key: key(22), image_path: CMD.into(), command_line: None });
+    t.p.session_b_hole(ms(3_000));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x200, 200, 100, "cmd /reused"));
+    t.at(5_000);
+    assert_eq!(t.p.procs.lookup_at(200, ms(3_100)).unwrap().start_key, key(22));
+    assert_eq!(t.p.procs.get(key(20)).unwrap().cmd_line.as_deref(), Some("cmd /launched"));
+}
+
+/// Plan 1b-4b-1a (R2): with the End lost in the hole, a process key reused
+/// by another process is not taken for the old one: known needs the same PID
+/// and no Terminate seen.
+#[test]
+fn a_reused_process_key_is_not_taken_for_its_old_process() {
+    // The old process's Terminate came (Session A), its classic End did not.
+    let mut t = T::new();
+    launched(&mut t);
+    t.ev(2_100, 4, None, stop_ev(200, 20));
+    t.p.lookups.live.insert(200, LiveProcess { start_key: key(22), image_path: CMD.into(), command_line: None });
+    t.p.session_b_hole(ms(2_500));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x200, 200, 100, "cmd /same-pid"));
+    t.at(5_000);
+    assert_eq!(t.p.procs.lookup_at(200, ms(3_000)).unwrap().cmd_line.as_deref(), Some("cmd /same-pid"));
+    assert_eq!(t.p.procs.get(key(20)).unwrap().cmd_line.as_deref(), Some("cmd /launched"));
+    // Neither came: the key now belongs to a process with another PID.
+    let mut t = T::new();
+    launched(&mut t);
+    t.p.lookups.live.insert(500, LiveProcess { start_key: key(50), image_path: CMD.into(), command_line: None });
+    t.p.session_b_hole(ms(2_500));
+    t.ev(3_600, 0, None, classic_at(ClassicKind::DcStart, 0x200, 500, 100, "cmd /other-pid"));
+    t.at(5_000);
+    assert_eq!(t.p.procs.lookup_at(500, ms(3_000)).unwrap().start_key, key(50));
+    assert_eq!(t.p.procs.get(key(20)).unwrap().cmd_line.as_deref(), Some("cmd /launched"));
+}
+
 #[test]
 fn a_classic_half_alone_uses_the_live_process_for_its_start_key() {
     let mut t = T::new();
@@ -620,6 +750,7 @@ fn the_sizes_name_each_bounded_structure() {
             "completion",
             "pending",
             "processes",
+            "process_keys",
             "file_map",
             "key_map",
             "confirmed_irps",

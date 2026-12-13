@@ -164,6 +164,11 @@ impl ProcessCache {
         self.by_key.get_mut(&start_key).map(|e| &mut e.info)
     }
 
+    /// Whether the process's Terminate was seen.
+    pub fn ended(&self, start_key: u64) -> bool {
+        self.by_key.get(&start_key).is_some_and(|e| e.end.is_some())
+    }
+
     /// Records the Terminate; the entry stays `retention` longer.
     pub fn end(&mut self, start_key: u64, ts: i64) {
         if let Some(e) = self.by_key.get_mut(&start_key) {
